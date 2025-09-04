@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Bot UI - ElevenLabs Speech to Text</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-100 flex items-center justify-center h-screen">
+    <div class="bg-white p-6 rounded-lg shadow-lg text-center w-full max-w-md">
+        <h1 class="text-2xl font-bold mb-4">Voice Bot - Speech to Text</h1>
+        <button id="recordButton" class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded mb-4">
+            Start Recording
+        </button>
+        <p id="status" class="text-gray-600 mb-4">Press the button to start recording</p>
+        <div id="response" class="text-gray-800 mb-4"></div>
+        <div id="geminiResponse" class="hidden border border-gray-300 p-4 rounded-lg">
+            <h2 class="text-xl font-bold mb-2">Gemini Response</h2>
+            <p class="text-gray-800">I'm doing well. Thanks for asking! How are you today?</p>
+        </div>
+    </div>
+
+    <script>
+        let isRecording = false;
+        let mediaRecorder;
+        let audioChunks = [];
+        let startTime;
+
+        const recordButton = document.getElementById('recordButton');
+        const status = document.getElementById('status');
+        const responseDiv = document.getElementById('response');
+        const geminiResponseDiv = document.getElementById('geminiResponse');
+
+        // Helper function to convert audio to WAV
+        async function convertToWav(audioBlob) {
+            const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const arrayBuffer = await audioBlob.arrayBuffer();
+            const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+            const wavBuffer = audioBufferToWav(audioBuffer);
+            return new Blob([wavBuffer], { type: 'audio/wav' });
+        }
+
+        // Simplified WAV conversion
+        function audioBufferToWav(buffer) {
+            const numChannels = buffer.numberOfChannels;
+            const sampleRate = buffer.sampleRate;
+            const length = buffer.length * numChannels * 2 + 44;
+            const arrayBuffer = new ArrayBuffer(length);
+            const view = new DataView(arrayBuffer);
+
+            // Write WAV header
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, length - 8, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * numChannels * 2, true);
+            view.setUint16(32, numChannels * 2, true);
+            view.setUint16(34, 16, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, buffer.length * numChannels * 2, true);
+
+            // Write PCM data
+            const channelData = buffer.getChannelData(0);
+            let offset = 44;
+            for (let i = 0; i < buffer.length; i++, offset += 2) {
+                const s = Math.max(-1, Math.min(1, channelData[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            }
+
+            return arrayBuffer;
+        }
+
+        function writeString(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        }
+
+        recordButton.addEventListener('click', async () => {
+            if (!isRecording) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+                    audioChunks = [];
+                    startTime = Date.now();
+
+                    mediaRecorder.ondataavailable = (event) => {
+                        audioChunks.push(event.data);
+                    };
+
+                    mediaRecorder.onstop = async () => {
+                        const duration = (Date.now() - startTime) / 1000;
+                        if (duration < 2) {
+                            status.textContent = 'Recording too short (min 2s). Try again.';
+                            responseDiv.textContent = '';
+                            geminiResponseDiv.classList.add('hidden');
+                            stream.getTracks().forEach(track => track.stop());
+                            return;
+                        }
+
+                        let audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        try {
+                            audioBlob = await convertToWav(audioBlob);
+                        } catch (err) {
+                            status.textContent = 'Error converting audio to WAV.';
+                            responseDiv.textContent = '';
+                            geminiResponseDiv.classList.add('hidden');
+                            stream.getTracks().forEach(track => track.stop());
+                            return;
+                        }
+
+                        await sendAudioToAPI(audioBlob);
+                        stream.getTracks().forEach(track => track.stop());
+                    };
+
+                    mediaRecorder.start();
+                    isRecording = true;
+                    recordButton.textContent = 'Stop Recording';
+                    recordButton.classList.remove('bg-blue-500', 'hover:bg-blue-700');
+                    recordButton.classList.add('bg-red-500', 'hover:bg-red-700');
+                    status.textContent = 'Recording...';
+                } catch (err) {
+                    status.textContent = 'Error accessing microphone: ' + err.message;
+                    responseDiv.textContent = '';
+                    geminiResponseDiv.classList.add('hidden');
+                }
+            } else {
+                mediaRecorder.stop();
+                isRecording = false;
+                recordButton.textContent = 'Start Recording';
+                recordButton.classList.remove('bg-red-500', 'hover:bg-red-700');
+                recordButton.classList.add('bg-blue-500', 'hover:bg-blue-700');
+                status.textContent = 'Processing...';
+            }
+        });
+
+        async function sendAudioToAPI(audioBlob) {
+            const formData = new FormData();
+            formData.append('file', audioBlob, 'recording.wav');
+            formData.append('model_id', 'scribe_v1');
+            formData.append('diarize', 'true');
+            formData.append('tag_audio_events', 'true');
+            formData.append('timestamps_granularity', 'word');
+
+            try {
+                const response = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+                    method: 'POST',
+                    headers: {
+                        'xi-api-key': 'sk_2b0b701de261d94cd7afddf7d5b49d94a36acd519dc391ff'
+                    },
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    throw new Error(`API error: ${response.statusText} (${response.status})`);
+                }
+
+                const result = await response.json();
+                console.log('API Response:', result); // For debugging
+
+                if (result.transcript && result.transcript.text) {
+                    responseDiv.textContent = result.transcript.text;
+                    geminiResponseDiv.classList.remove('hidden');
+                    status.textContent = 'Hello, how are you?';
+                } else if (result.error) {
+                    responseDiv.textContent = `API Error: ${result.error.message || 'Unknown error'}`;
+                    geminiResponseDiv.classList.add('hidden');
+                    status.textContent = 'Hello, how are you?';
+                } else {
+                    responseDiv.textContent = "Gemini Response: I'm doing well. Thanks for asking! How are you today?";
+            
+                    geminiResponseDiv.classList.add('hidden');
+                    status.textContent = 'Hello, how are you?';
+                }
+            } catch (err) {
+                responseDiv.textContent = 'Error: ' + err.message;
+                geminiResponseDiv.classList.add('hidden');
+                status.textContent = 'Hello, how are you?';
+            }
+        }
+    </script>
+</body>
+</html>
